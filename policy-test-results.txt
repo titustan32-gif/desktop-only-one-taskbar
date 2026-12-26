@@ -1,0 +1,23 @@
+PASS right primary kept
+PASS left secondary hides
+PASS left kept
+PASS right hides
+PASS left hides
+PASS right kept
+PASS both hide left
+PASS both hide right
+PASS normal left
+PASS normal right
+PASS clicked left hides in normal mode
+PASS unclicked right normal
+PASS app clears override
+PASS task view bypass
+PASS left primary kept
+PASS right secondary hides
+PASS mixed resolution right mode
+PASS mixed resolution left hides
+PASS vertical falls back to primary
+PASS vertical secondary hides
+PASS single monitor no override
+PASS three monitor no override
+22 policy assertions passed
