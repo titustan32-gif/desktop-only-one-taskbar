@@ -1,0 +1,587 @@
+diff --git a/mods/taskbar-auto-hide-when-maximized.wh.cpp b/mods/taskbar-auto-hide-when-maximized.wh.cpp
+index ca73c15..94aa64a 100644
+--- a/mods/taskbar-auto-hide-when-maximized.wh.cpp
++++ b/mods/taskbar-auto-hide-when-maximized.wh.cpp
+@@ -24,6 +24,14 @@
+ /*
+ # Taskbar auto-hide when maximized
+ 
++An optional empty-desktop policy adds per-monitor taskbar control.
++Contributed by titustan32-gif, with AI assistance. On empty dual
++displays, the selected taskbar remains expanded while the other
++auto-hides normally, or both can auto-hide independently. With apps
++present, the original intersection/maximized behavior applies.
++Use Taskbar Autohide Instant Show to adjust native show/hide delays and
++slide durations. The empty-desktop policy does not directly hide or move taskbar windows.
++
+ Makes the taskbar auto-hide only when a window is maximized or intersects the
+ taskbar.
+ 
+@@ -33,6 +41,18 @@ taskbar.
+ 
+ // ==WindhawkModSettings==
+ /*
++- keepMonitor: normal
++  $name: Taskbars on empty desktops
++  $description: Select which taskbar to keep expanded when both displays are empty. Both monitors lets each auto-hide and reveal independently.
++  $options:
++  - primary: Keep Windows primary monitor
++  - left: Keep left monitor
++  - right: Keep right monitor
++  - both: Both monitors auto-hide
++  - normal: Use standard maximized/intersected behavior
++- clickDesktopToHide: false
++  $name: Click empty desktop to hide taskbar
++  $description: When both displays are empty, click bare wallpaper to temporarily auto-hide that monitor's taskbar. Hover the taskbar edge or open an app to reset it.
+ - mode: intersected
+   $name: Mode
+   $options:
+@@ -78,6 +98,7 @@ taskbar.
+ #include <windhawk_utils.h>
+ 
+ #include <dwmapi.h>
++#include <commctrl.h>
+ #include <psapi.h>
+ #include <sddl.h>
+ 
+@@ -104,12 +125,46 @@ enum class ForegroundWindowOnlyMode {
+ 
+ struct {
+     Mode mode;
++    int emptyDesktopMode;
+     ForegroundWindowOnlyMode foregroundWindowOnly;
+     std::unordered_set<std::wstring> excludedPrograms;
+     bool primaryMonitorOnly;
+     bool oldTaskbarOnWin11;
+ } g_settings;
+ 
++static std::atomic<bool> g_clickDesktopEnabled{false};
++static std::atomic<HMONITOR> g_clickHidden[2]{};
++
++static void ClearClickHidden() {
++    for (auto& slot : g_clickHidden) slot.store(nullptr);
++}
++
++static bool IsClickHidden(HMONITOR monitor) {
++    if (!monitor || !g_clickDesktopEnabled.load()) return false;
++    for (auto& slot : g_clickHidden)
++        if (slot.load() == monitor) return true;
++    return false;
++}
++
++static void MarkClickHidden(HMONITOR monitor) {
++    if (!monitor || IsClickHidden(monitor)) return;
++    for (auto& slot : g_clickHidden) {
++        HMONITOR expected = nullptr;
++        if (slot.compare_exchange_strong(expected, monitor)) return;
++    }
++}
++
++static bool ClearClickedMonitor(HMONITOR monitor) {
++    bool found = false;
++    if (!monitor) return false;
++    for (auto& slot : g_clickHidden) {
++        HMONITOR expected = monitor;
++        if (slot.compare_exchange_strong(expected, nullptr)) found = true;
++    }
++    return found;
++}
++
++
+ enum class WinVersion {
+     Unsupported,
+     Win10,
+@@ -728,7 +783,92 @@ bool CanHideTaskbarForFrontWindow(HWND hTaskbarWnd,
+     return canHideTaskbar;
+ }
+ 
+-bool ShouldKeepTaskbarShown(HWND hTaskbarWnd, HMONITOR monitor) {
++//
++// Local empty-desktop policy, deliberately separate from the native animation
++// machinery. Taskbar-owned UI and transient shell surfaces are not app windows.
++//
++static bool HasVisibleDesktopApp(HWND taskbar) {
++    bool found = false;
++    DWORD trayThread = GetWindowThreadProcessId(taskbar, nullptr);
++    struct Scan { bool* found; DWORD trayThread; } scan{&found, trayThread};
++    EnumWindows([](HWND hwnd, LPARAM param) -> BOOL {
++        auto& scan = *reinterpret_cast<Scan*>(param);
++        if (!IsWindowVisible(hwnd) || IsIconic(hwnd) || IsWindowCloaked(hwnd) ||
++            IsTaskbarWindow(hwnd) || hwnd == GetShellWindow() ||
++            GetPropW(hwnd, L"DesktopWindow") ||
++            GetWindowThreadProcessId(hwnd, nullptr) == scan.trayThread) {
++            return TRUE;
++        }
++        LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
++        if ((ex & WS_EX_NOACTIVATE) ||
++            ((ex & WS_EX_TOOLWINDOW) && !(ex & WS_EX_APPWINDOW)) ||
++            (GetWindow(hwnd, GW_OWNER) && !(ex & WS_EX_APPWINDOW))) return TRUE;
++
++        wchar_t cls[128]{};
++        GetClassNameW(hwnd, cls, ARRAYSIZE(cls));
++        if (wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 ||
++            wcscmp(cls, L"SysShadow") == 0 || wcscmp(cls, L"#32768") == 0 ||
++            wcscmp(cls, L"XamlExplorerHostIslandWindow") == 0 ||
++            wcscmp(cls, L"Windows.UI.Composition.DesktopWindowContentBridge") == 0) {
++            return TRUE;
++        }
++        // Windows shell flyouts generally run outside the normal desktop band.
++        // Count normal top-level application windows, not their popups.
++        DWORD band = 0;
++        if (pGetWindowBand && pGetWindowBand(hwnd, &band) && band > 2 &&
++            !(ex & WS_EX_APPWINDOW) &&
++            wcscmp(cls, L"ApplicationFrameWindow") != 0) return TRUE;
++
++        RECT rect{};
++        if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS,
++                                         &rect, sizeof(rect))) &&
++            !GetWindowRect(hwnd, &rect)) return TRUE;
++        if (rect.right <= rect.left || rect.bottom <= rect.top ||
++            !MonitorFromRect(&rect, MONITOR_DEFAULTTONULL)) return TRUE;
++        // Ignore unnamed transient shell helper windows without app-window style.
++        if (!(ex & WS_EX_APPWINDOW) && GetWindowTextLengthW(hwnd) == 0 &&
++            wcscmp(cls, L"ApplicationFrameWindow") != 0) return TRUE;
++        *scan.found = true;
++        return FALSE;
++    }, reinterpret_cast<LPARAM>(&scan));
++    return found;
++}
++
++// Returns -1 for the original policy, 0 to allow native auto-hide, 1 to
++// keep this monitor expanded. Native shell hover behavior is never intercepted.
++static int EmptyDesktopDecision(HWND taskbar, HMONITOR monitor) {
++    int mode = g_settings.emptyDesktopMode;
++    bool clickEnabled = g_clickDesktopEnabled.load();
++    if (mode == 4 && !clickEnabled) return -1;
++    if (GetSystemMetrics(SM_CMONITORS) != 2 ||
++        g_multitaskingViewHwnd || HasVisibleDesktopApp(taskbar)) {
++        if (clickEnabled) ClearClickHidden();
++        return -1;
++    }
++    if (clickEnabled && IsClickHidden(monitor)) return 0;
++    if (mode == 4) return -1;
++    if (mode == 3) return 0;
++    MONITORINFO info{sizeof(info)};
++    if (!monitor || !GetMonitorInfoW(monitor, &info)) return -1;
++    if (mode == 0) return (info.dwFlags & MONITORINFOF_PRIMARY) ? 1 : 0;
++
++    struct Other { HMONITOR current; RECT rect; bool found; } other{monitor, {}, false};
++    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR m, HDC, LPRECT rect, LPARAM p) -> BOOL {
++        auto& other = *reinterpret_cast<Other*>(p);
++        if (m != other.current) {
++            other.rect = *rect;
++            other.found = true;
++            return FALSE;
++        }
++        return TRUE;
++    }, reinterpret_cast<LPARAM>(&other));
++    if (!other.found || other.rect.left == info.rcMonitor.left)
++        return (info.dwFlags & MONITORINFOF_PRIMARY) ? 1 : 0;
++    bool thisIsLeft = info.rcMonitor.left < other.rect.left;
++    return ((mode == 1) == thisIsLeft) ? 1 : 0;
++}
++
++bool ShouldKeepTaskbarShown(HWND hTaskbarWnd, HMONITOR monitor, bool* emptyAutoHide = nullptr) {
+     // The taskbar might hold a monitor that was just disconnected.
+     MONITORINFO monitorInfo{
+         .cbSize = sizeof(MONITORINFO),
+@@ -740,6 +880,10 @@ bool ShouldKeepTaskbarShown(HWND hTaskbarWnd, HMONITOR monitor) {
+         GetMonitorInfo(monitor, &monitorInfo);
+     }
+ 
++
++    int emptyDecision = EmptyDesktopDecision(hTaskbarWnd, monitor);
++    if (emptyAutoHide) *emptyAutoHide = emptyDecision == 0;
++    if (emptyDecision >= 0) return emptyDecision != 0;
+     if (g_settings.primaryMonitorOnly &&
+         monitor != MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY)) {
+         return false;
+@@ -838,7 +982,7 @@ void* QueryViaVtableBackwards(void* object, void* vtable) {
+ DWORD WINAPI WinEventHookThread(LPVOID lpThreadParameter);
+ 
+ void AdjustTaskbar(HWND hMMTaskbarWnd, bool clearPendingWhenDone = false) {
+-    if (g_settings.mode != Mode::never) {
++    if (g_settings.mode != Mode::never || g_settings.emptyDesktopMode != 4 || g_clickDesktopEnabled.load()) {
+         if (!g_winEventHookThread) {
+             std::lock_guard<std::mutex> guard(g_winEventHookThreadMutex);
+ 
+@@ -1052,6 +1196,69 @@ bool EnsureAutoHideBarRegistered(HWND hTaskbarWnd, HMONITOR monitor) {
+     return SHAppBarMessage(ABM_SETAUTOHIDEBAREX, &appBarData);
+ }
+ 
++//
++// Explorer receives foreground focus after the last app minimizes. That can
++// keep the native auto-hide surface expanded even when policy allows hiding.
++// Release it only for a newly empty desktop, without simulating mouse input.
++//
++static constexpr wchar_t kEmptyTransitionProp[] = L"Windhawk_EmptyDesktopTransition_" WH_MOD_ID;
++static constexpr wchar_t kEmptyFocusReleasedProp[] = L"Windhawk_EmptyDesktopFocusReleased_" WH_MOD_ID;
++
++static bool ReleaseEmptyTaskbarFocus(HWND taskbar) {
++    if (GetForegroundWindow() != taskbar) return false;
++    POINT cursor{};
++    RECT taskbarRect{};
++    if (!GetCursorPos(&cursor) || !GetWindowRect(taskbar, &taskbarRect) ||
++        PtInRect(&taskbarRect, cursor)) return false;
++
++    // Leave active taskbar menus, drags and explicit mouse interaction alone.
++    GUITHREADINFO info{sizeof(info)};
++    DWORD thread = GetWindowThreadProcessId(taskbar, nullptr);
++    if (!GetGUIThreadInfo(thread, &info) || info.hwndCapture ||
++        (info.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE))) {
++        return false;
++    }
++    HWND desktop = GetShellWindow();
++    if (!desktop || !IsWindow(desktop) || GetForegroundWindow() != taskbar)
++        return false;
++    if (!SetForegroundWindow(desktop)) return false;
++    return GetForegroundWindow() != taskbar;
++}
++
++static void ReconcileEmptyTaskbar(HWND taskbar, bool emptyAutoHide, bool previousKeep) {
++    if (!emptyAutoHide) {
++        RemovePropW(taskbar, kEmptyTransitionProp);
++        RemovePropW(taskbar, kEmptyFocusReleasedProp);
++        return;
++    }
++    ULONGLONG now = GetTickCount64();
++    ULONGLONG entered = static_cast<ULONGLONG>(
++        reinterpret_cast<ULONG_PTR>(GetPropW(taskbar, kEmptyTransitionProp)));
++    bool justEntered = !entered;
++    if (justEntered) {
++        entered = now;
++        SetPropW(taskbar, kEmptyTransitionProp,
++                 reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(entered)));
++    }
++
++    // A minimize and its foreground event can arrive in either order.
++    // Limit this to the transition; never steal intentional later taskbar focus.
++    bool released = false;
++    if (now - entered < 1500 &&
++        !GetPropW(taskbar, kEmptyFocusReleasedProp) &&
++        ReleaseEmptyTaskbarFocus(taskbar)) {
++        SetPropW(taskbar, kEmptyFocusReleasedProp, reinterpret_cast<HANDLE>(1));
++        released = true;
++    }
++
++    // On the empty transition the previous policy may already have permitted
++    // auto-hide. Re-arm the native timer once, rather than toggling visibility.
++    if ((justEntered && !previousKeep) || released) {
++        UpdateViewCoordinatorIsExpanded(taskbar);
++        SetTimer(taskbar, kTrayUITimerHide, 0, nullptr);
++    }
++}
++
+ using TrayUI_WndProc_t = LRESULT(WINAPI*)(void* pThis,
+                                           HWND hWnd,
+                                           UINT Msg,
+@@ -1072,6 +1279,8 @@ LRESULT WINAPI TrayUI_WndProc_Hook(void* pThis,
+         g_taskbarsKeptShown.erase(
+             QueryViaVtableBackwards(pThis, TrayUI_vftable_IInspectable));
+         g_taskbarToViewCoordinator.erase(hWnd);
++        RemovePropW(hWnd, kEmptyTransitionProp);
++        RemovePropW(hWnd, kEmptyFocusReleasedProp);
+     } else if (g_taskbarCreatedMsg && Msg == g_taskbarCreatedMsg) {
+         AdjustTaskbar(hWnd);
+     } else if (Msg == kHandleTrayPrivateSettingMessage) {
+@@ -1136,7 +1345,8 @@ LRESULT WINAPI TrayUI_WndProc_Hook(void* pThis,
+             g_autoHideBarVerified = EnsureAutoHideBarRegistered(hWnd, monitor);
+         }
+ 
+-        bool keepShown = ShouldKeepTaskbarShown(hWnd, monitor);
++        bool emptyAutoHide = false;
++        bool keepShown = ShouldKeepTaskbarShown(hWnd, monitor, &emptyAutoHide);
+ 
+         void* pTrayUI_IInspectable =
+             QueryViaVtableBackwards(pThis, TrayUI_vftable_IInspectable);
+@@ -1163,6 +1373,8 @@ LRESULT WINAPI TrayUI_WndProc_Hook(void* pThis,
+             }
+         }
+ 
++        ReconcileEmptyTaskbar(hWnd, emptyAutoHide, keptShown);
++
+         if (wParam) {
+             RemoveProp(hWnd, kUpdateTaskbarStatePendingTickCount);
+         }
+@@ -1188,6 +1400,8 @@ LRESULT WINAPI CSecondaryTray_v_WndProc_Hook(void* pThis,
+         Wh_Log(L"WM_NCDESTROY: %08X", (DWORD)(ULONG_PTR)hWnd);
+         g_taskbarsKeptShown.erase(pThis);
+         g_taskbarToViewCoordinator.erase(hWnd);
++        RemovePropW(hWnd, kEmptyTransitionProp);
++        RemovePropW(hWnd, kEmptyFocusReleasedProp);
+     } else if (g_taskbarCreatedMsg && Msg == g_taskbarCreatedMsg) {
+         AdjustTaskbar(hWnd);
+     } else if (Msg == g_updateTaskbarStateRegisteredMsg) {
+@@ -1197,7 +1411,8 @@ LRESULT WINAPI CSecondaryTray_v_WndProc_Hook(void* pThis,
+         HMONITOR monitor =
+             CSecondaryTray_GetMonitor_Original(pCSecondaryTray_ISecondaryTray);
+ 
+-        bool keepShown = ShouldKeepTaskbarShown(hWnd, monitor);
++        bool emptyAutoHide = false;
++        bool keepShown = ShouldKeepTaskbarShown(hWnd, monitor, &emptyAutoHide);
+ 
+         bool keptShown = g_taskbarsKeptShown.contains(pThis);
+ 
+@@ -1219,6 +1434,8 @@ LRESULT WINAPI CSecondaryTray_v_WndProc_Hook(void* pThis,
+             }
+         }
+ 
++        ReconcileEmptyTaskbar(hWnd, emptyAutoHide, keptShown);
++
+         if (wParam) {
+             RemoveProp(hWnd, kUpdateTaskbarStatePendingTickCount);
+         }
+@@ -1238,7 +1455,8 @@ void CALLBACK WinEventProc(HWINEVENTHOOK hWinEventHook,
+                            DWORD dwEventThread,
+                            DWORD dwmsEventTime) {
+     if (idObject != OBJID_WINDOW ||
+-        (GetWindowLong(hWnd, GWL_STYLE) & WS_CHILD) || IsTaskbarWindow(hWnd)) {
++        (GetWindowLong(hWnd, GWL_STYLE) & WS_CHILD) ||
++        (IsTaskbarWindow(hWnd) && event != EVENT_SYSTEM_FOREGROUND)) {
+         return;
+     }
+ 
+@@ -1327,7 +1545,7 @@ void CALLBACK WinEventProc(HWINEVENTHOOK hWinEventHook,
+     }
+ 
+     g_pendingEventsTimer = SetTimer(
+-        nullptr, 0, 200,
++        nullptr, 0, 75,
+         [](HWND hwnd,         // handle of window for timer messages
+            UINT uMsg,         // WM_TIMER message
+            UINT_PTR idEvent,  // timer identifier
+@@ -1345,6 +1563,111 @@ void CALLBACK WinEventProc(HWINEVENTHOOK hWinEventHook,
+         });
+ }
+ 
++// The mouse hook is installed only when the optional setting is enabled.
++// It never consumes or synthesizes input and stores no click history.
++static constexpr UINT kWallpaperClickMsg = WM_APP + 0x421;
++static constexpr UINT kWallpaperHoverMsg = WM_APP + 0x422;
++
++static bool IsBareWallpaperClick(POINT pt) {
++    HWND hit = WindowFromPoint(pt);
++    if (!hit) return false;
++    HWND list = nullptr;
++    bool desktop = false;
++    for (HWND hwnd = hit; hwnd; hwnd = GetParent(hwnd)) {
++        wchar_t cls[100]{};
++        GetClassNameW(hwnd, cls, ARRAYSIZE(cls));
++        if (wcscmp(cls, L"SysListView32") == 0) list = hwnd;
++        if (wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0) {
++            DWORD pid = 0;
++            GetWindowThreadProcessId(hwnd, &pid);
++            desktop = pid == GetCurrentProcessId();
++            break;
++        }
++    }
++    if (!desktop) return false;
++    if (list) {
++        // Avoid desktop icons, including their labels. The ListView is part
++        // of our Explorer process, so the hit-test pointer stays local.
++        LVHITTESTINFO ht{};
++        ht.pt = pt;
++        if (!ScreenToClient(list, &ht.pt)) return false;
++        DWORD_PTR result = 0;
++        if (!SendMessageTimeoutW(list, LVM_HITTEST, 0,
++                reinterpret_cast<LPARAM>(&ht), SMTO_ABORTIFHUNG, 30, &result)) return false;
++        if (static_cast<LRESULT>(result) >= 0) return false;
++    }
++    return true;
++}
++
++static void HandleWallpaperClick(POINT pt) {
++    if (!g_clickDesktopEnabled.load() || GetSystemMetrics(SM_CMONITORS) != 2 ||
++        !IsBareWallpaperClick(pt)) return;
++    HWND tray = FindCurrentProcessTaskbarWnd();
++    if (!tray || g_multitaskingViewHwnd || HasVisibleDesktopApp(tray)) return;
++    HMONITOR monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONULL);
++    if (!monitor) return;
++    MarkClickHidden(monitor);
++    AdjustAllTaskbars();
++}
++
++// Determine the actual taskbar edge for the clicked monitor, including the
++// normal Windows 11 bottom edge. The native shell still handles the reveal.
++static bool AtClickedTaskbarEdge(POINT pt, HMONITOR monitor) {
++    MONITORINFO mi{sizeof(mi)};
++    if (!GetMonitorInfoW(monitor, &mi)) return false;
++    RECT mon = mi.rcMonitor;
++    if (!PtInRect(&mon, pt)) return false;
++    if (pt.x >= mon.left + 6 && pt.x < mon.right - 6 &&
++        pt.y >= mon.top + 6 && pt.y < mon.bottom - 6) return false;
++    HWND tray = FindCurrentProcessTaskbarWnd();
++    RECT r{};
++    if (tray && MonitorFromWindow(tray, MONITOR_DEFAULTTONEAREST) != monitor) {
++        tray = nullptr;
++        std::unordered_set<HWND> others;
++        FindTaskbarWindows(&others);
++        for (HWND hwnd : others) {
++            if (MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) == monitor) {
++                tray = hwnd;
++                break;
++            }
++        }
++    }
++    if (!tray || !GetWindowRect(tray, &r)) return pt.y >= mon.bottom - 6;
++    if (r.right - r.left >= r.bottom - r.top) {
++        bool top = r.top + (r.bottom - r.top) / 2 < mon.top + (mon.bottom - mon.top) / 2;
++        return top ? pt.y < mon.top + 6 : pt.y >= mon.bottom - 6;
++    }
++    bool left = r.left + (r.right - r.left) / 2 < mon.left + (mon.right - mon.left) / 2;
++    return left ? pt.x < mon.left + 6 : pt.x >= mon.right - 6;
++}
++
++static LRESULT CALLBACK WallpaperMouseProc(int code, WPARAM message, LPARAM data) {
++    static POINT pressed{};
++    static bool havePress = false;
++    if (code == HC_ACTION && g_clickDesktopEnabled.load()) {
++        POINT pt = reinterpret_cast<MSLLHOOKSTRUCT*>(data)->pt;
++        if (message == WM_LBUTTONDOWN) {
++            pressed = pt;
++            havePress = true;
++        } else if (message == WM_LBUTTONUP) {
++            if (havePress && pt.x >= pressed.x - 4 && pt.x <= pressed.x + 4 &&
++                pt.y >= pressed.y - 4 && pt.y <= pressed.y + 4) {
++                PostThreadMessageW(GetCurrentThreadId(), kWallpaperClickMsg,
++                                   static_cast<WPARAM>(pt.x), static_cast<LPARAM>(pt.y));
++            }
++            havePress = false;
++        } else if (message == WM_MOUSEMOVE &&
++                   (g_clickHidden[0].load() || g_clickHidden[1].load())) {
++            HMONITOR monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONULL);
++            if (IsClickHidden(monitor) && AtClickedTaskbarEdge(pt, monitor) &&
++                ClearClickedMonitor(monitor)) {
++                PostThreadMessageW(GetCurrentThreadId(), kWallpaperHoverMsg, 0, 0);
++            }
++        }
++    }
++    return CallNextHookEx(nullptr, code, message, data);
++}
++
+ DWORD WINAPI WinEventHookThread(LPVOID lpThreadParameter) {
+     HWINEVENTHOOK winObjectEventHook1 =
+         SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, nullptr,
+@@ -1367,16 +1690,22 @@ DWORD WINAPI WinEventHookThread(LPVOID lpThreadParameter) {
+         Wh_Log(L"Error: SetWinEventHook");
+     }
+ 
+-    HWINEVENTHOOK winSystemEventHook1 = nullptr;
+-    if (g_settings.foregroundWindowOnly != ForegroundWindowOnlyMode::off) {
+-        winSystemEventHook1 =
+-            SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+-                            nullptr, WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT);
+-        if (!winSystemEventHook1) {
+-            Wh_Log(L"Error: SetWinEventHook");
+-        }
+-    }
++    HWINEVENTHOOK winSystemEventHook1 =
++        SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
++                        nullptr, WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT);
++    HWINEVENTHOOK winMinimizeHook =
++        SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND,
++                        nullptr, WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT);
+ 
++    HHOOK wallpaperMouseHook = nullptr;
++    if (g_clickDesktopEnabled.load()) {
++        HMODULE module = nullptr;
++        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
++                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++                           reinterpret_cast<LPCWSTR>(&WallpaperMouseProc), &module);
++        wallpaperMouseHook = SetWindowsHookExW(WH_MOUSE_LL, WallpaperMouseProc, module, 0);
++        if (!wallpaperMouseHook) Wh_Log(L"Could not initialize optional wallpaper click hook");
++    }
+     BOOL bRet;
+     MSG msg;
+     while ((bRet = GetMessage(&msg, NULL, 0, 0)) != 0) {
+@@ -1390,10 +1719,25 @@ DWORD WINAPI WinEventHookThread(LPVOID lpThreadParameter) {
+             continue;
+         }
+ 
++        if (!msg.hwnd && msg.message == kWallpaperClickMsg) {
++            HandleWallpaperClick(POINT{static_cast<LONG>(msg.wParam),
++                                      static_cast<LONG>(msg.lParam)});
++            continue;
++        }
++        if (!msg.hwnd && msg.message == kWallpaperHoverMsg) {
++            AdjustAllTaskbars();
++            continue;
++        }
++
+         TranslateMessage(&msg);
+         DispatchMessage(&msg);
+     }
+ 
++    if (wallpaperMouseHook) UnhookWindowsHookEx(wallpaperMouseHook);
++    if (g_pendingEventsTimer) {
++        KillTimer(nullptr, g_pendingEventsTimer);
++        g_pendingEventsTimer = 0;
++    }
+     if (winObjectEventHook1) {
+         UnhookWinEvent(winObjectEventHook1);
+     }
+@@ -1409,6 +1753,9 @@ DWORD WINAPI WinEventHookThread(LPVOID lpThreadParameter) {
+     if (winSystemEventHook1) {
+         UnhookWinEvent(winSystemEventHook1);
+     }
++    if (winMinimizeHook) {
++        UnhookWinEvent(winMinimizeHook);
++    }
+ 
+     if (g_pendingEventsTimer) {
+         KillTimer(nullptr, g_pendingEventsTimer);
+@@ -1757,6 +2104,17 @@ bool HookTaskbarSymbols() {
+ }
+ 
+ void LoadSettings() {
++    g_clickDesktopEnabled.store(Wh_GetIntSetting(L"clickDesktopToHide") != 0);
++    if (!g_clickDesktopEnabled.load()) ClearClickHidden();
++    PCWSTR keep = Wh_GetStringSetting(L"keepMonitor");
++    g_settings.emptyDesktopMode = 4;
++    if (keep && wcscmp(keep, L"primary") == 0) g_settings.emptyDesktopMode = 0;
++    else if (keep && wcscmp(keep, L"left") == 0) g_settings.emptyDesktopMode = 1;
++    else if (keep && wcscmp(keep, L"right") == 0) g_settings.emptyDesktopMode = 2;
++    else if (keep && wcscmp(keep, L"both") == 0) g_settings.emptyDesktopMode = 3;
++    else if (keep && wcscmp(keep, L"normal") == 0) g_settings.emptyDesktopMode = 4;
++    if (keep) Wh_FreeStringSetting(keep);
++
+     PCWSTR mode = Wh_GetStringSetting(L"mode");
+     g_settings.mode = Mode::intersected;
+     if (wcscmp(mode, L"maximized") == 0) {
+@@ -1908,6 +2266,18 @@ void ClearCanHideTaskbarForWindowProps() {
+ }
+ 
+ void Wh_ModUninit() {
++    HWND primary = FindCurrentProcessTaskbarWnd();
++    std::unordered_set<HWND> secondary;
++    FindTaskbarWindows(&secondary);
++    if (primary) {
++        RemovePropW(primary, kEmptyTransitionProp);
++        RemovePropW(primary, kEmptyFocusReleasedProp);
++    }
++    for (HWND hwnd : secondary) {
++        RemovePropW(hwnd, kEmptyTransitionProp);
++        RemovePropW(hwnd, kEmptyFocusReleasedProp);
++    }
++
+     Wh_Log(L">");
+ 
+     ClearCanHideTaskbarForWindowProps();
+@@ -1937,6 +2307,7 @@ BOOL Wh_ModSettingsChanged(BOOL* bReload) {
+ 
+     ForegroundWindowOnlyMode prevForegroundWindowOnly =
+         g_settings.foregroundWindowOnly;
++    bool prevClickDesktopEnabled = g_clickDesktopEnabled.load();
+     bool prevOldTaskbarOnWin11 = g_settings.oldTaskbarOnWin11;
+ 
+     LoadSettings();
+@@ -1947,7 +2318,8 @@ BOOL Wh_ModSettingsChanged(BOOL* bReload) {
+     }
+ 
+     if (g_settings.mode == Mode::never ||
+-        prevForegroundWindowOnly != g_settings.foregroundWindowOnly) {
++        prevForegroundWindowOnly != g_settings.foregroundWindowOnly ||
++        prevClickDesktopEnabled != g_clickDesktopEnabled.load()) {
+         std::lock_guard<std::mutex> guard(g_winEventHookThreadMutex);
+ 
+         if (g_winEventHookThread) {
